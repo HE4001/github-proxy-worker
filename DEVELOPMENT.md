@@ -5,7 +5,7 @@
 - 运行时：Cloudflare Workers，传统 `addEventListener('fetch', ...)` 写法。
 - 依赖：零运行时依赖，不引入打包器或 UI 框架。
 - 前端：由 Worker 返回的原生 HTML、CSS、JavaScript 单页界面。
-- 数据源：只访问 GitHub 官方 REST API 和经过严格域名校验的 GitHub 下载域名。
+- 数据源：只访问 GitHub 官方 REST API 和经过严格域名校验的 GitHub 与 Hugging Face 下载域名。
 - 部署：主文件为 `worker.js`，可直接粘贴到 Worker 或由 Wrangler 部署。
 
 ## 2. 页面信息架构
@@ -14,6 +14,7 @@
 
 1. GitHub 项目首页，如 `https://github.com/owner/repo`：加载项目面板。
 2. GitHub Release、Archive、Blob、Raw、Gist 等资源 URL：生成代理下载链接。
+3. Hugging Face 模型、数据集和 Space 文件：共享前后端文件路径校验，blob 转 resolve。仅跟随来自 Hugging Face 的站内缓存和指定 CDN 跳转，保留 Range 与签名查询串。
 
 项目面板包含：
 
@@ -54,7 +55,7 @@
 
 ## 4. 安全与可靠性约束
 
-- 只接受 HTTPS GitHub URL；hostname 必须精确命中允许列表。
+- 只接受 HTTPS GitHub 或 Hugging Face URL；hostname 必须精确命中允许列表。
 - 项目 URL 仅接受 `/owner/repo` 或尾随 `/`，可剥离 `.git`。
 - GitHub API 路径参数逐段编码，禁止 `..` 和控制字符。
 - 转发前删除 Cookie、Authorization、Proxy-Authorization、Forwarded 和来源 IP 头。
@@ -70,7 +71,7 @@
 - `PREFIX` 统一规范为以 `/` 开头、以 `/` 结尾。
 - 首页、API、代理链接和重定向都通过同一个前缀帮助函数生成。
 - 前端通过服务端注入的 JSON 配置获得 `PREFIX`，不硬编码 `/`。
-- 代理 URL 格式：`<origin><PREFIX><absolute-github-url>`。
+- 代理 URL 格式：`<origin><PREFIX><absolute-resource-url>`。
 
 ## 6. 明确开发路径
 

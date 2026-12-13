@@ -1,5 +1,5 @@
 /*
- * GitHub resource proxy and repository browser.
+ * GitHub and Hugging Face resource proxy and repository browser.
  *
  * This file intentionally uses the classic Cloudflare Worker event API.  It
  * has no imports so it can be pasted directly into the Workers editor.
@@ -59,7 +59,7 @@ var CORS_HEADERS = {
 
 var ERROR_MESSAGES = {
   bad_request: "The request is invalid.",
-  invalid_target: "The target URL is not an allowed GitHub resource.",
+  invalid_target: "Expected a supported GitHub or Hugging Face resource URL.",
   invalid_repository_url: "A public GitHub repository URL is required.",
   repository_url_requires_api: "Repository pages are browsed through the project API.",
   invalid_contents_query: "The repository contents query is invalid.",
@@ -241,6 +241,41 @@ function validateGithubRepoParts(parts) {
   return parts && parts.length >= 2 && isRepositoryPart(parts[0], 39) && isRepositoryPart(parts[1], 100);
 }
 
+// Also embedded in the page so both entry points accept the same file URLs.
+function huggingFaceFile(parsed) {
+  if (parsed.hostname !== "huggingface.co" && parsed.hostname !== "hf.co") return null;
+  if (parsed.port || parsed.href.length > MAX_PROXY_URL_LENGTH) return null;
+  var parts = pathSegments(parsed.pathname);
+  if (!parts || parsed.pathname.endsWith("/")) return null;
+  var start = parts[0] === "datasets" || parts[0] === "spaces" ? 1 : 0;
+  var route = start + 1;
+  if (!["resolve", "blob", "raw"].includes(parts[route])) route++;
+  if (!["resolve", "blob", "raw"].includes(parts[route]) || parts.length < route + 3) return null;
+  for (var i = start; i < route; i++) {
+    if (!isRepositoryPart(parts[i], 96)) return null;
+  }
+  var url = new URL(parsed.href);
+  url.hostname = "huggingface.co";
+  var segments = url.pathname.split("/");
+  if (parts[route] === "blob") segments[route + 1] = "resolve";
+  url.pathname = segments.join("/");
+  return { url: url, host: url.hostname, kind: "huggingface" };
+}
+
+function huggingFaceRedirect(url) {
+  if (!hasSafeUrlParts(url) || url.hash) return null;
+  var host = url.hostname;
+  if (host === "huggingface.co" || host === "hf.co") {
+    var parts = pathSegments(url.pathname);
+    if (!parts || parts.length < 6 || parts[0] !== "api" || parts[1] !== "resolve-cache" ||
+        !["models", "datasets", "spaces"].includes(parts[2])) return huggingFaceFile(url);
+  } else if (![
+    "cas-bridge.xethub.hf.co", "us.aws.cdn.hf.co", "eu.aws.cdn.hf.co",
+    "cdn-lfs.huggingface.co", "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co"
+  ].includes(host)) return null;
+  return { url: url, host: host, kind: "huggingface" };
+}
+
 function parseResourceTarget(value) {
   if (value instanceof URL) value = value.toString();
   if (typeof value !== "string" || !value.trim() || value.length > MAX_PROXY_URL_LENGTH || isControlCharacter(value)) return null;
@@ -251,8 +286,8 @@ function parseResourceTarget(value) {
   } catch (_) {
     return null;
   }
-  if (!hasSafeUrlParts(parsed) || !isAllowedResourceHost(parsed.hostname)) return null;
-  if (parsed.hash) return null;
+  if (!hasSafeUrlParts(parsed) || parsed.hash) return null;
+  if (!isAllowedResourceHost(parsed.hostname)) return huggingFaceFile(parsed);
 
   var host = parsed.hostname.toLowerCase();
   var parts = pathSegments(parsed.pathname);
@@ -972,7 +1007,8 @@ async function handleContentsApi(request, env, config) {
 async function fetchProxyResource(request, env, config, targetInfo) {
   var fetcher = getFetcher(env);
   if (!fetcher) return errorResponse("proxy_fetch_failed", 502, request);
-  var current = targetInfo.url.toString();
+  var current = targetInfo;
+  var isHuggingFace = targetInfo.kind === "huggingface";
   var seen = {};
   var redirects = 0;
   var method = requestMethod(request);
@@ -990,9 +1026,7 @@ async function fetchProxyResource(request, env, config, targetInfo) {
   }
 
   while (true) {
-    var parsed = parseResourceTarget(current);
-    if (!parsed || parsed.kind === "repository") return errorResponse("unsafe_redirect", 502, request);
-    var key = parsed.url.toString();
+    var key = current.url.toString();
     if (seen[key]) return errorResponse("redirect_loop", 502, request);
     seen[key] = true;
     var init = { method: method, headers: requestHeaders, redirect: "manual" };
@@ -1017,17 +1051,18 @@ async function fetchProxyResource(request, env, config, targetInfo) {
       } catch (_) {
         return errorResponse("invalid_redirect", 502, request);
       }
-      if (!hasSafeUrlParts(next) || !isAllowedResourceHost(next.hostname)) return errorResponse("unsafe_redirect", 502, request);
-      var nextInfo = parseResourceTarget(next.toString());
+      var nextInfo = isHuggingFace ? huggingFaceRedirect(next) :
+        (isAllowedResourceHost(next.hostname) ? parseResourceTarget(next) : null);
       if (!nextInfo || nextInfo.kind === "repository") return errorResponse("unsafe_redirect", 502, request);
       if (method === "POST" && (nextInfo.kind !== "git" || (nextInfo.gitOperation !== "git-upload-pack" && nextInfo.gitOperation !== "git-receive-pack"))) return errorResponse("unsafe_redirect", 502, request);
       if (method !== "POST" && nextInfo.kind === "git" && nextInfo.gitOperation && nextInfo.gitOperation !== "info/refs") return errorResponse("unsafe_redirect", 502, request);
-      current = next.toString();
+      current = nextInfo;
       redirects += 1;
       continue;
     }
     var headers = copyUpstreamHeaders(upstream.headers);
     addCommonHeaders(headers);
+    if (isHuggingFace) headers.set("Content-Security-Policy", "sandbox; default-src 'none'");
     var body = method === "HEAD" || status === 204 || status === 205 || status === 304 ? null : upstream.body;
     return new Response(body, { status: status || 502, statusText: upstream.statusText || "", headers: headers });
   }
@@ -1066,808 +1101,264 @@ function generateHomePage(input, runtimeConfig) {
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta name="description" content="浏览公开 GitHub 仓库，并为 Release、Raw、Archive 与 Gist 资源生成代理链接。">
-  <title>Passage — GitHub 资源中转与仓库浏览</title>
+  <meta name="description" content="浏览公开 GitHub 仓库，并为 GitHub 资源和 Hugging Face 文件生成代理链接。">
+  <title>Passage — GitHub 与 Hugging Face 资源中转</title>
   <style>
     :root {
-      color-scheme: light;
-      --page: #ffffff;
-      --section: #f5f5f7;
-      --card: #ffffff;
-      --raised: #ffffff;
-      --ink: #1d1d1f;
-      --ink-soft: #4b4b50;
-      --muted: #6e6e73;
-      --line: rgba(0, 0, 0, .075);
-      --line-strong: rgba(0, 0, 0, .14);
-      --blue: #0071e3;
-      --blue-hover: #0077ed;
-      --blue-soft: rgba(0, 113, 227, .08);
-      --success: #247a3f;
-      --success-soft: transparent;
-      --warning: #8a5d00;
-      --warning-soft: #fff8e7;
-      --danger: #c4323f;
-      --danger-soft: #fff4f5;
-      --shadow-sm: 0 6px 20px rgba(0, 0, 0, .035);
-      --shadow: 0 18px 54px rgba(0, 0, 0, .055);
-      --radius-xl: 24px;
-      --radius-lg: 18px;
-      --radius: 14px;
-      --radius-sm: 10px;
-      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-      font-family: var(--sans);
-    }
-
-    :root[data-theme="dark"] {
-      color-scheme: dark;
-      --page: #000000;
-      --section: #1d1d1f;
-      --card: #161617;
-      --raised: #232325;
-      --ink: #f5f5f7;
-      --ink-soft: #d2d2d7;
-      --muted: #a1a1a6;
-      --line: rgba(255, 255, 255, .105);
-      --line-strong: rgba(255, 255, 255, .2);
-      --blue: #2997ff;
-      --blue-hover: #40a1ff;
-      --blue-soft: rgba(41, 151, 255, .14);
-      --success: #5fc67a;
-      --success-soft: transparent;
-      --warning: #ffd36a;
-      --warning-soft: rgba(255, 211, 106, .1);
-      --danger: #ff8a94;
-      --danger-soft: rgba(255, 138, 148, .11);
-      --shadow-sm: 0 7px 24px rgba(0, 0, 0, .22);
-      --shadow: 0 20px 64px rgba(0, 0, 0, .35);
-    }
-
-    * { box-sizing: border-box; }
-    html { min-width: 300px; scroll-behavior: smooth; }
-    body {
-      min-height: 100vh;
-      margin: 0;
-      color: var(--ink);
-      background: var(--page);
-      font-family: var(--sans);
-      line-height: 1.55;
-      -webkit-font-smoothing: antialiased;
-      text-rendering: optimizeLegibility;
-    }
-    button, input { font: inherit; }
-    button, a { -webkit-tap-highlight-color: transparent; }
-    button { color: inherit; }
-    a { color: var(--blue); text-underline-offset: 3px; }
-    a:hover { color: var(--blue-hover); }
-    :focus-visible {
-      outline: 3px solid rgba(0, 113, 227, .28);
-      outline-offset: 3px;
-    }
-    :root[data-theme="dark"] :focus-visible { outline-color: rgba(41, 151, 255, .42); }
-    [hidden] { display: none !important; }
-    ::selection { color: var(--ink); background: var(--blue-soft); }
-    h1, h2, h3, p { overflow-wrap: anywhere; }
-    svg { display: block; }
-
-    .skip-link {
-      position: fixed;
-      z-index: 100;
-      top: 12px;
-      left: 12px;
-      padding: 10px 14px;
-      border-radius: 10px;
-      color: #ffffff;
-      background: var(--blue);
-      font-weight: 600;
-      transform: translateY(-150%);
-      transition: transform .18s ease;
-    }
-    .skip-link:focus { transform: translateY(0); }
-
-    .shell {
-      width: min(1120px, calc(100% - 64px));
-      margin-inline: auto;
-    }
-    .visually-hidden {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      margin: -1px;
-      padding: 0;
-      border: 0;
-      clip: rect(0 0 0 0);
-      white-space: nowrap;
-    }
-
-    main { padding-bottom: 88px; }
-    .hero {
-      padding: clamp(68px, 9vw, 104px) 0 58px;
-      text-align: center;
-    }
-    .hero-intro {
-      max-width: 900px;
-      margin-inline: auto;
-      animation: enter .5s ease-out both;
-    }
-    h1 {
-      max-width: 860px;
-      margin: 0 auto;
-      font-size: clamp(3.75rem, 6.2vw, 4.5rem);
-      font-weight: 600;
-      line-height: 1.08;
-      letter-spacing: -.055em;
-      text-wrap: balance;
-    }
-    .highlight { color: inherit; }
-    .hero-copy {
-      max-width: 620px;
-      margin: 24px auto 0;
-      color: var(--muted);
-      font-size: clamp(1rem, 1.5vw, 1.12rem);
-      line-height: 1.65;
-      text-wrap: balance;
-    }
-
-    .command-panel {
-      position: relative;
-      max-width: 760px;
-      margin: 36px auto 0;
-      padding: 24px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius-xl);
-      background: var(--card);
-      box-shadow: var(--shadow);
-      text-align: left;
-      animation: enter .5s .06s ease-out both;
-    }
-    .url-form { display: grid; gap: 12px; }
-    .input-label-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .input-label {
-      color: var(--ink);
-      font-size: .85rem;
-      font-weight: 600;
-    }
-    .input-meta {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .input-action-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 10px;
-    }
-    .url-field {
-      min-width: 0;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 44px;
-      align-items: center;
-      border: 1px solid var(--line-strong);
-      border-radius: var(--radius);
-      background: var(--raised);
-      transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
-    }
-    .url-field:focus-within {
-      border-color: var(--blue);
-      box-shadow: 0 0 0 3px var(--blue-soft);
-    }
-    .url-field:has(.url-input[aria-invalid="true"]) {
-      border-color: var(--danger);
-      background: var(--danger-soft);
-    }
-    .url-input {
-      width: 100%;
-      min-width: 0;
-      height: 58px;
-      padding: 0 4px 0 16px;
-      border: 0;
-      border-radius: inherit;
-      color: var(--ink);
-      background: transparent;
-      outline: 0;
-      caret-color: var(--blue);
-    }
-    .url-input::placeholder { color: var(--muted); opacity: .72; }
-    @supports not selector(:has(*)) {
-      .url-input[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--danger); }
-    }
-    .clear-button {
-      width: 44px;
-      height: 44px;
-      display: grid;
-      place-items: center;
-      border: 0;
-      border-radius: 10px;
-      color: var(--muted);
-      background: transparent;
-      cursor: pointer;
-      font-size: 1.25rem;
-      line-height: 1;
-      transition: color .18s ease, background .18s ease;
-    }
-    .clear-button:hover { color: var(--ink); background: var(--section); }
-
-    .primary-button,
-    .secondary-button,
-    .text-button {
-      min-height: 44px;
-      border-radius: 12px;
-      cursor: pointer;
-      font-weight: 600;
-      transition: background .18s ease, border-color .18s ease, color .18s ease, transform .18s ease;
-    }
-    .primary-button {
-      padding: 0 20px;
-      border: 1px solid var(--blue);
-      color: #ffffff;
-      background: var(--blue);
-      white-space: nowrap;
-    }
-    .primary-button:hover { border-color: var(--blue-hover); color: #ffffff; background: var(--blue-hover); transform: translateY(-1px); }
-    .primary-button:active { transform: scale(.98); }
-    .primary-button:disabled { cursor: wait; opacity: .58; transform: none; }
-    .input-submit {
-      min-width: 118px;
-      min-height: 60px;
-      border-radius: var(--radius);
-    }
-    .secondary-button {
-      padding: 0 14px;
-      border: 1px solid var(--line-strong);
-      color: var(--ink);
-      background: var(--raised);
-    }
-    .secondary-button:hover { border-color: var(--ink-soft); background: var(--section); transform: translateY(-1px); }
-    .secondary-button:active { transform: scale(.98); }
-    .form-hint {
-      min-height: 1.5em;
-      margin: 0;
-      padding-inline: 2px;
-      color: var(--muted);
-      font-size: .8rem;
-    }
-    .form-hint.error { color: var(--danger); font-weight: 600; }
-    .form-hint.success { color: var(--success); font-weight: 600; }
-    .input-kind {
-      display: inline-flex;
-      align-items: center;
-      min-height: 26px;
-      padding: 3px 9px;
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      color: var(--muted);
-      background: var(--section);
-      font-size: .72rem;
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .input-kind.valid {
-      color: var(--success);
-      border-color: rgba(36, 122, 63, .2);
-      background: var(--success-soft);
-    }
-    .icon-button {
-      width: 44px;
-      height: 44px;
-      display: grid;
-      place-items: center;
-      border: 0;
-      border-radius: 50%;
-      color: var(--muted);
-      background: transparent;
-      cursor: pointer;
-      font-size: 1rem;
-      transition: color .18s ease, background .18s ease;
-    }
-    .icon-button:hover { color: var(--ink); background: var(--section); }
-
-    .quick-links {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 4px;
-      margin-top: 2px;
-      padding-inline: 2px;
-    }
-    .quick-label { color: var(--muted); font-size: .78rem; }
-    .quick-dot { color: var(--line-strong); font-size: .75rem; }
-    .example-button {
-      min-height: 44px;
-      padding: 0 5px;
-      border: 0;
-      color: var(--blue);
-      background: transparent;
-      cursor: pointer;
-      font-size: .78rem;
-      font-weight: 500;
-    }
-    .example-button:hover { color: var(--blue-hover); text-decoration: underline; }
-    kbd {
-      padding: 2px 5px;
-      border: 1px solid var(--line);
-      border-bottom-color: var(--line-strong);
-      border-radius: 5px;
-      color: var(--muted);
-      background: var(--section);
-      font-family: var(--mono);
-      font-size: .68rem;
-    }
-
-    .results {
-      max-width: 1040px;
-      margin: 48px auto 0;
-      scroll-margin-top: 28px;
-    }
-    .panel {
-      margin-top: 20px;
-      padding: clamp(24px, 3.4vw, 34px);
-      border: 1px solid var(--line);
-      border-radius: var(--radius-xl);
-      background: var(--card);
-      box-shadow: var(--shadow-sm);
-      scroll-margin-top: 28px;
-      animation: result-enter .28s ease-out both;
-    }
-    .panel-header {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 24px;
-      margin-bottom: 24px;
-    }
-    .section-kicker {
-      display: block;
-      margin-bottom: 8px;
-      color: var(--muted);
-      font-size: .71rem;
-      font-weight: 600;
-      letter-spacing: .03em;
-    }
-    .panel h2 {
-      margin: 0;
-      font-size: clamp(1.55rem, 3vw, 2rem);
-      font-weight: 600;
-      line-height: 1.16;
-      letter-spacing: -.035em;
-    }
-    .panel h3 { margin: 0; font-size: 1rem; font-weight: 600; }
-    .section-caption { margin: 8px 0 0; color: var(--muted); font-size: .86rem; }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      min-height: 26px;
-      padding: 3px 9px;
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      color: var(--muted);
-      background: var(--section);
-      font-size: .69rem;
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .badge.success { color: var(--success); border-color: rgba(36, 122, 63, .2); background: var(--success-soft); }
-    .badge.warning { color: var(--warning); border-color: rgba(138, 93, 0, .2); background: var(--warning-soft); }
-    .badge.danger { color: var(--danger); border-color: rgba(196, 50, 63, .2); background: var(--danger-soft); }
-
-    .status-panel { text-align: center; }
-    .status-orbit {
-      width: 30px;
-      height: 30px;
-      margin: 0 auto 18px;
-      border: 2px solid var(--line);
-      border-top-color: var(--blue);
-      border-radius: 50%;
-      animation: spin .8s linear infinite;
-    }
-    .status-title { margin: 0; font-size: 1.08rem; font-weight: 600; }
-    .status-copy { max-width: 620px; margin: 8px auto 0; color: var(--muted); font-size: .9rem; }
-    .status-actions { display: flex; justify-content: center; gap: 10px; margin-top: 20px; }
-    .skeleton-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 10px;
-      margin-top: 26px;
-    }
-    .skeleton {
-      height: 64px;
-      border-radius: 12px;
-      background: linear-gradient(100deg, var(--section) 20%, var(--raised) 45%, var(--section) 70%);
-      background-size: 220% 100%;
-      animation: shimmer 1.25s ease infinite;
-    }
-    .warning-panel { border-color: rgba(138, 93, 0, .2); background: var(--warning-soft); box-shadow: none; text-align: left; }
-    .warning-list { margin: 12px 0 0; padding-left: 21px; color: var(--ink-soft); }
-    .warning-list li + li { margin-top: 6px; }
-
-    .proxy-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-    }
-    .url-card {
-      min-width: 0;
-      padding: 16px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--section);
-    }
-    .field-label {
-      display: block;
-      margin-bottom: 8px;
-      color: var(--muted);
-      font-size: .72rem;
-      font-weight: 600;
-    }
-    .output-input {
-      width: 100%;
-      min-width: 0;
-      height: 36px;
-      padding: 0;
-      border: 0;
-      color: var(--ink);
-      background: transparent;
-      outline: 0;
-      font-family: var(--mono);
-      font-size: .78rem;
-      text-overflow: ellipsis;
-    }
-    .proxy-actions {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 14px;
-      margin-top: 18px;
-    }
-    .link-actions {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 8px 14px;
-    }
-    .button-link,
-    .secondary-link {
-      min-height: 44px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 12px;
-      font-size: .84rem;
-      font-weight: 600;
-      text-decoration: none;
-      transition: background .18s ease, border-color .18s ease, transform .18s ease;
-    }
-    .button-link {
-      padding: 0 15px;
-      border: 1px solid var(--line-strong);
-      color: var(--ink);
-      background: var(--raised);
-    }
-    .button-link:hover { border-color: var(--ink-soft); color: var(--ink); background: var(--section); transform: translateY(-1px); }
-    .secondary-link { padding: 0 3px; color: var(--blue); }
-    .secondary-link:hover { color: var(--blue-hover); }
-
-    .repo-top {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      align-items: start;
-      gap: 24px;
-    }
-    .repo-name-row { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
-    .repo-description {
-      max-width: 720px;
-      margin: 12px 0 0;
-      color: var(--ink-soft);
-      font-size: 1rem;
-      line-height: 1.6;
-    }
-    .repo-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px 14px; }
-    .overview-grid {
-      display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-      margin-top: 30px;
-      border-block: 1px solid var(--line);
-    }
-    .metric {
-      min-width: 0;
-      padding: 18px 14px;
-      border-right: 1px solid var(--line);
-    }
-    .metric:first-child { padding-left: 0; }
-    .metric:last-child { border-right: 0; }
-    .metric-label { display: block; margin-bottom: 6px; color: var(--muted); font-size: .66rem; font-weight: 500; }
-    .metric-value { display: block; overflow-wrap: anywhere; font-size: .9rem; font-weight: 600; }
-    .clone-box {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      gap: 12px;
-      align-items: center;
-      margin-top: 18px;
-      padding: 12px 14px;
-      border-radius: var(--radius);
-      background: var(--section);
-    }
-    .clone-label { color: var(--muted); font-size: .7rem; font-weight: 600; }
-    .clone-command {
-      min-width: 0;
-      overflow: hidden;
-      color: var(--ink-soft);
-      font-family: var(--mono);
-      font-size: .75rem;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .release-list { display: grid; gap: 10px; }
-    .release-card {
-      overflow: hidden;
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--card);
-    }
-    .release-card[open] { border-color: var(--line-strong); }
-    .release-summary {
-      min-height: 72px;
-      padding: 17px 18px;
-      list-style: none;
-      cursor: pointer;
-      transition: background .18s ease;
-    }
-    .release-summary::-webkit-details-marker { display: none; }
-    .release-summary::marker { content: ""; }
-    .release-summary:focus-visible { outline-offset: -4px; }
-    .release-summary:hover { background: var(--section); }
-    .release-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; }
-    .release-top > :first-child { min-width: 0; }
-    .release-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-    .release-meta { margin: 7px 0 0; color: var(--muted); font-size: .72rem; }
-    .release-summary-side { display: flex; align-items: center; gap: 9px; }
-    .release-chevron {
-      width: 32px;
-      height: 32px;
-      display: grid;
-      place-items: center;
-      flex: 0 0 auto;
-      border-radius: 50%;
-      color: var(--muted);
-      background: var(--section);
-      font-size: 1rem;
-    }
-    .release-chevron::before { content: "＋"; }
-    .release-card[open] .release-chevron::before { content: "−"; }
-    .release-body { padding: 0 18px 18px; border-top: 1px solid var(--line); }
-    .release-body-actions { display: flex; justify-content: flex-end; padding-top: 10px; }
-    .release-empty { margin: 16px 0 0; color: var(--muted); font-size: .84rem; }
-    .asset-list { margin: 10px 0 0; padding: 0; list-style: none; }
-    .asset-row {
-      min-height: 52px;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto auto;
-      align-items: center;
-      gap: 14px;
-      padding: 10px 2px;
-      border-top: 1px solid var(--line);
-    }
-    .asset-row:first-child { border-top: 0; }
-    .asset-name { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: .79rem; font-weight: 600; }
-    .asset-size { color: var(--muted); font-size: .7rem; white-space: nowrap; }
-    .asset-link { min-height: 44px; display: inline-flex; align-items: center; color: var(--blue); font-size: .8rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
-
-    .file-tools { display: flex; align-items: center; gap: 9px; }
-    .file-filter {
-      width: min(250px, 34vw);
-      height: 42px;
-      padding: 0 13px;
-      border: 1px solid var(--line-strong);
-      border-radius: 11px;
-      color: var(--ink);
-      background: var(--raised);
-      font-size: .8rem;
-    }
-    .file-filter:focus { border-color: var(--blue); outline: 3px solid var(--blue-soft); outline-offset: 0; }
-    .file-browser {
-      overflow: hidden;
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--card);
-    }
-    .file-list { margin: 0; padding: 0; list-style: none; }
-    .file-list .file-list { margin-left: 28px; border-left: 1px solid var(--line); }
-    .file-row {
-      min-height: 52px;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 12px;
-      padding: 7px 14px;
-      border-top: 1px solid var(--line);
-      transition: background .18s ease;
-    }
-    .file-list > .file-node:first-child > .file-row { border-top: 0; }
-    .file-list .file-list > .file-node > .file-row { border-top: 1px solid var(--line); }
-    .file-row:hover { background: var(--section); }
-    .file-main { min-width: 0; display: flex; align-items: center; gap: 10px; }
-    .file-kind {
-      flex: 0 0 auto;
-      min-width: 34px;
-      padding: 2px 5px;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      color: var(--muted);
-      background: var(--section);
-      font-family: var(--mono);
-      font-size: .58rem;
-      font-weight: 600;
-      text-align: center;
-      text-transform: uppercase;
-    }
-    .file-kind.directory { color: var(--blue); border-color: rgba(0, 113, 227, .18); background: var(--blue-soft); }
-    .directory-toggle {
-      min-width: 0;
-      min-height: 44px;
-      display: inline-flex;
-      align-items: center;
-      gap: 9px;
-      padding: 5px;
-      border: 0;
-      border-radius: 9px;
-      color: var(--ink);
-      background: transparent;
-      cursor: pointer;
-      text-align: left;
-    }
-    .directory-toggle:hover { color: var(--blue); background: var(--blue-soft); }
-    .disclosure { width: 1em; color: var(--muted); transition: transform .18s ease; }
-    .directory-toggle[aria-expanded="true"] .disclosure { transform: rotate(90deg); }
-    .file-name { min-width: 0; overflow-wrap: anywhere; font-size: .86rem; font-weight: 500; }
-    .file-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 12px; font-size: .77rem; }
-    .file-actions a { min-height: 44px; display: inline-flex; align-items: center; }
-    .file-placeholder { padding: 14px 16px 14px 48px; color: var(--muted); border-top: 1px solid var(--line); font-size: .84rem; }
-    .file-error { color: var(--danger); }
-    .text-button { margin-left: 8px; padding: 4px 7px; border: 0; color: var(--blue); background: transparent; text-decoration: underline; text-underline-offset: 3px; }
-
-    .readme-card {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 24px;
-      align-items: center;
-      padding: 22px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--section);
-    }
-    .readme-card p { max-width: 700px; margin: 8px 0 0; color: var(--muted); font-size: .85rem; }
-    .empty-state {
-      padding: 32px 22px;
-      color: var(--muted);
-      text-align: center;
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--section);
-    }
-
-    @keyframes enter {
-      from { opacity: 0; transform: translateY(10px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    @keyframes result-enter {
-      from { opacity: 0; transform: translateY(7px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    @keyframes shimmer { to { background-position-x: -220%; } }
-
-    @media (max-width: 1024px) {
-      .shell { width: calc(100% - 48px); }
-      .overview-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .metric:nth-child(3) { border-right: 0; }
-      .metric:nth-child(-n+3) { border-bottom: 1px solid var(--line); }
-    }
-
-    @media (max-width: 768px) {
-      .hero { padding-top: 64px; }
-      h1 { font-size: clamp(3.05rem, 9vw, 4rem); }
-      .proxy-grid { grid-template-columns: 1fr; }
-      .repo-top { grid-template-columns: 1fr; }
-      .repo-actions { justify-content: flex-start; }
-      .asset-row { grid-template-columns: minmax(0, 1fr) auto; }
-      .asset-link { grid-column: 1 / -1; justify-self: start; }
-      .readme-card { grid-template-columns: 1fr; }
-    }
-
-    @media (max-width: 640px) {
-      .shell { width: calc(100% - 40px); }
-      main { padding-bottom: 64px; }
-      .hero { padding: 52px 0 46px; }
-      h1 { font-size: clamp(2.35rem, 11vw, 2.85rem); line-height: 1.1; letter-spacing: -.045em; }
-      .hero-copy { margin-top: 18px; font-size: 1rem; }
-      .command-panel { margin-top: 30px; padding: 18px; border-radius: 20px; }
-      .input-action-row { grid-template-columns: 1fr; }
-      .input-submit { width: 100%; min-height: 54px; }
-      .results { margin-top: 34px; }
-      .panel { padding: 22px 18px; border-radius: 20px; }
-      .panel-header { display: grid; gap: 14px; }
-      .panel-header > .badge { justify-self: start; }
-      .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .metric:nth-child(n) { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-      .metric:nth-child(even) { border-right: 0; }
-      .metric:nth-last-child(-n+2) { border-bottom: 0; }
-      .clone-box { grid-template-columns: 1fr auto; }
-      .clone-label { grid-column: 1 / -1; }
-      .release-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
-      .release-summary-side { justify-content: flex-end; }
-      .file-row { grid-template-columns: 1fr; gap: 2px; }
-      .file-actions { justify-content: flex-start; padding-left: 44px; }
-      .file-tools { align-items: flex-start; flex-direction: column; }
-      .file-filter { width: 100%; }
-      .file-list .file-list { margin-left: 14px; }
-    }
-
-    @media (max-width: 360px) {
-      .shell { width: calc(100% - 32px); }
-      .hero { padding-top: 44px; }
-      .input-label-row { align-items: flex-start; }
-      .input-meta { gap: 4px; }
-      .release-top { grid-template-columns: 1fr; }
-      .release-summary-side { justify-content: space-between; }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      html { scroll-behavior: auto; }
-      *, *::before, *::after {
-        animation-duration: .01ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: .01ms !important;
-        scroll-behavior: auto !important;
-      }
-      .primary-button:active,
-      .secondary-button:active,
-      .button-link:hover { transform: none; }
+      color-scheme:light;
+      --bg:#fafafa; --surface:#fff; --low:#f4f4f4; --tone:#ebebeb;
+      --ink:#191919; --primary:#151515; --on-primary:white; --muted:#595959;
+      --line:#dedede; --outline:#999; --warning:var(--tone); --on-warning:var(--ink);
+      --error:var(--ink); --hover:#0000000c; --art:#161616; --paper:white;
+    }
+    :root[data-theme=dark] {
+      color-scheme:dark;
+      --bg:#101010; --surface:#1c1c1c; --low:#252525; --tone:#303030;
+      --ink:#f5f5f5; --primary:#fafafa; --on-primary:#151515; --muted:#bcbcbc;
+      --line:#414141; --outline:#888; --hover:#ffffff15; --art:#f1f1f1; --paper:#242424;
+    }
+    * { box-sizing:border-box; min-width:0 }
+    [hidden] { display:none!important }
+    body { margin:0; color:var(--ink); background:var(--bg); font:16px/1.55 Roboto,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif }
+    button,input,a { font:inherit; color:inherit }
+    button,a,summary { -webkit-tap-highlight-color:transparent; cursor:pointer; transition:background .16s,transform .16s,box-shadow .16s }
+    button,input { border:0; padding:0; background:none }
+    button:disabled { cursor:wait; opacity:.6 }
+    button:active,a:active { transform:scale(.98) }
+    a { text-decoration:none }
+    :focus-visible { outline:3px solid var(--ink); outline-offset:3px }
+    svg { display:block; flex:none }
+    .icon { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+    h1,h2,h3,p { margin:0 }
+    h1 { font-size:clamp(36px,4.4vw,56px); line-height:1.22; letter-spacing:-.045em; font-weight:650 }
+    h2 { font-size:24px; line-height:1.35; font-weight:600 }
+    h3 { font-size:17px; font-weight:600 }
+    .topbar,.brand,.tools,.primary-button,.secondary-button,.button-link,.secondary-link,.icon-button,.example,.example-icon,.hero,.field,.input-row,.examples-heading,footer {
+      display:flex; align-items:center; gap:10px
+    }
+    .skip-link { position:absolute; left:12px; top:-100px; background:var(--surface); padding:12px; z-index:1 }
+    .skip-link:focus { top:10px }
+    .topbar { justify-content:space-between; padding:18px clamp(20px,5vw,88px) }
+    .brand { font-size:24px; font-weight:650; letter-spacing:-1px }
+    .brand svg { width:36px; height:36px }
+    .tools { gap:4px }
+    .icon-button,.primary-button,.secondary-button,.button-link,.secondary-link { justify-content:center; min-height:44px; border-radius:100px; font-size:14px; font-weight:600; padding:0 20px; white-space:nowrap }
+    .icon-button { padding:0; width:44px; flex:none }
+    .primary-button,.button-link { background:var(--primary); color:var(--on-primary) }
+    .secondary-button,.secondary-link { background:var(--tone) }
+    .icon-button:hover,.file-actions a:hover,.asset-link:hover,.text-button:hover,.release-summary:hover { background:var(--hover) }
+    .primary-button:hover,.button-link:hover,.secondary-button:hover,.secondary-link:hover { box-shadow:0 2px 6px #0003; opacity:.88 }
+    main { width:min(960px,92%); margin:clamp(32px,7vh,84px) auto 48px }
+    .workspace { background:var(--low); border-radius:36px; padding:clamp(28px,4vw,52px); position:relative }
+    .hero { justify-content:space-between; margin-bottom:32px; position:relative }
+    .hero p { color:var(--muted); margin-top:14px; font-size:16px; line-height:1.7; text-wrap:balance }
+    .flight { width:36%; max-width:320px; margin:-18px 0; color:var(--art); pointer-events:none }
+    .input-row { padding:9px; border-radius:40px; background:var(--surface); box-shadow:0 2px 6px #0000000d,0 0 0 1px var(--line); transition:box-shadow .18s }
+    .input-row:focus-within { box-shadow:0 0 0 2px var(--ink) }
+    .field { flex:1; padding-left:15px; gap:14px; color:var(--muted) }
+    .field input { width:100%; height:48px; outline:none; color:var(--ink) }
+    input::placeholder { color:var(--muted); opacity:1 }
+    kbd { font:14px/24px monospace; text-align:center; border:1px solid var(--line); border-radius:6px; width:26px; flex:none }
+    .field:focus-within kbd,.field:has(input:not(:placeholder-shown)) kbd { display:none }
+    .input-submit { min-height:50px; min-width:120px; padding:0 24px; font-size:16px; gap:14px }
+    .hint-row { display:flex; gap:8px; align-items:center; margin:14px 20px -8px }
+    .hint-row:has(.form-hint:empty),.form-hint:empty { display:none }
+    .form-hint { color:var(--muted); font-size:14px; margin-top:12px }
+    .hint-row .form-hint { margin:0 }
+    .form-hint.error { font-weight:600 }
+    .form-hint.error::before { content:"⚠ "; font-family:Arial,sans-serif }
+    .examples { margin-top:36px }
+    .examples-heading { font-weight:550; font-size:17px; padding:0 4px 16px }
+    .example-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px }
+    .example { border:1px solid var(--line); background:var(--surface); border-radius:22px; text-align:left; padding:24px 20px; gap:14px; position:relative }
+    .example:hover { transform:translateY(-2px); box-shadow:0 4px 12px #00000010; background:var(--low) }
+    .example-icon { width:46px; height:46px; background:var(--low); border-radius:50%; justify-content:center; flex:none }
+    .example-icon svg { width:26px; height:26px }
+    .example b { font-size:16px; font-weight:600 }
+    .example small { display:block; font-size:13px; margin-top:3px; color:var(--muted) }
+    .example>.icon { width:18px; margin-left:auto; align-self:flex-start }
+    footer { justify-content:center; font-size:13px; color:var(--muted); margin:44px 0 }
+    footer svg.icon { width:16px; height:16px }
+    .results:has(> :not([hidden])) { margin-top:24px }
+    main:has(.results > :not([hidden])) .examples { display:none }
+    dialog { background:var(--surface); color:var(--ink); border:0; width:min(460px,92%); border-radius:28px; padding:28px }
+    dialog::backdrop { background:#0008 }
+    dialog p { font-size:15px; color:var(--muted); margin:16px 0 }
+    dialog button { margin:20px 0 0 auto }
+    @media(max-width:900px) {
+      .example { align-items:flex-start; flex-direction:column; padding:20px }
+      .example>.icon { position:absolute; right:18px; top:20px }
+      .hero p { max-width:320px }
+    }
+    @media(max-width:680px) {
+      main { margin:20px auto 28px }
+      .topbar { padding:10px 16px }
+      .brand { font-size:21px }
+      .brand svg { width:32px; height:32px }
+      .workspace { padding:28px 18px 22px; border-radius:26px }
+      .hero { padding-left:4px; margin-bottom:22px }
+      h1 { font-size:clamp(28px,7.4vw,36px) }
+      .hero p { margin-top:14px; font-size:14px; max-width:none }
+      .flight { position:absolute; width:30%; right:-4px; top:-13px; margin:0; max-width:118px }
+      .hero h1 { min-height:44px }
+      .input-row { flex-wrap:wrap; background:none; box-shadow:none!important; padding:0; gap:12px }
+      .field { flex-basis:100%; padding:0 8px 0 15px; border-radius:28px; background:var(--surface); gap:8px; box-shadow:0 0 0 1px var(--line) }
+      .field:focus-within { box-shadow:0 0 0 2px var(--ink) }
+      .field input { height:54px }
+      kbd { display:none }
+      .input-submit { width:100% }
+      .hint-row { margin:12px 4px 0 }
+      .example-grid { grid-template-columns:1fr; gap:10px }
+      .example { align-items:center; flex-direction:row; padding:14px 16px; border-radius:18px }
+      .example>.icon { position:static; align-self:center }
+      .examples { margin-top:26px }
+      footer { margin:28px 0 }
+    }
+    @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important } }
+    /* Resource and repository views */
+    .results, #project-result { display:grid; gap:18px; scroll-margin-top:24px }
+    .panel { padding:clamp(20px,3vw,32px); background:var(--surface); border-radius:28px; overflow-wrap:anywhere }
+    .panel-header,.repo-top,.release-top,.readme-card,.file-row,.asset-row {
+      display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap
+    }
+    .panel-header { margin-bottom:20px }
+    .link-actions,.repo-actions,.file-tools,.file-actions,.repo-name-row,.release-title,.release-summary-side,.file-main,.directory-toggle {
+      display:flex; align-items:center; gap:10px; flex-wrap:wrap
+    }
+    .section-kicker,.field-label,.metric-label,.clone-label { display:block; font-size:13px; color:var(--muted); margin-bottom:6px }
+    .section-kicker { color:var(--primary); font-weight:600 }
+    .section-caption,.repo-description,.release-meta,.asset-size,.readme-card p,.status-copy,.release-empty,.empty-state,.file-placeholder {
+      color:var(--muted); font-size:14px; margin-top:5px
+    }
+    .badge,.file-kind { display:inline-flex; padding:5px 12px; font-size:12px; line-height:18px; border-radius:10px; background:var(--tone); color:var(--primary) }
+    .warning-panel,.badge.warning { background:var(--warning); color:var(--on-warning) }
+    .warning-panel .section-kicker { color:inherit }
+    .badge.danger,.file-error,.error { color:var(--error) }
+    .proxy-grid { display:grid; gap:16px; margin-bottom:20px }
+    .output-input,.file-filter { height:48px; padding:0 16px; background:var(--low); border:1px solid var(--outline); border-radius:12px; font-size:15px; width:100% }
+    #proxy-output { color:var(--primary); background:var(--tone); border-color:transparent }
+    .repo-top>div:first-child { flex:1 1 320px }
+    .overview-grid,.skeleton-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin:24px 0 }
+    .metric,.skeleton { background:var(--low); padding:16px; border-radius:16px }
+    .metric-value { font-size:18px; font-weight:550 }
+    .clone-box { display:flex; flex-wrap:wrap; align-items:center; gap:12px }
+    .clone-label { margin:0 }
+    .clone-command { flex:1 1 240px; font:14px/1.6 Consolas,monospace; background:var(--low); padding:12px; border-radius:12px }
+    .release-card { background:var(--low); border-radius:16px; margin-top:8px }
+    .release-summary { list-style:none; padding:18px; cursor:pointer; border-radius:16px }
+    .release-summary::-webkit-details-marker { display:none }
+    .release-chevron { width:10px; height:10px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(45deg); margin:0 6px 4px }
+    details[open] .release-chevron { transform:rotate(225deg); margin-bottom:-4px }
+    .release-body { padding:0 18px 16px }
+    .asset-list,.file-list { list-style:none; padding:0; margin:0 }
+    .asset-row,.file-row { padding:10px 0; border-top:1px solid var(--line); font-size:14px; gap:8px }
+    .asset-name,.file-main { flex:1 1 230px }
+    .file-filter { width:min(210px,100%); height:42px }
+    .file-list .file-list { padding-inline-start:clamp(6px,1.5vw,18px); border-left:1px solid var(--line) }
+    .file-main,.directory-toggle { flex-wrap:nowrap; text-align:left }
+    .directory-toggle { min-height:40px; font-size:14px; padding:0; color:var(--primary) }
+    .disclosure { font-size:24px }
+    [aria-expanded=true] .disclosure { transform:rotate(90deg) }
+    .file-kind { padding:2px 7px; border-radius:6px }
+    .file-actions { gap:2px; margin-left:auto }
+    .file-actions a,.asset-link,.text-button { padding:10px; border-radius:24px; color:var(--primary); font-weight:600 }
+    .file-placeholder,.empty-state { padding:16px 0 }
+    .status-panel { text-align:center }
+    .status-title { font-size:20px; font-weight:600 }
+    .status-actions { margin-top:16px }
+    .status-orbit { margin:0 auto 16px; width:36px; height:36px; border-radius:50%; border:4px solid var(--tone); border-top-color:var(--primary); animation:spin .85s linear infinite }
+    .skeleton { height:70px; animation:pulse 1s alternate infinite }
+    @keyframes spin { to { transform:rotate(360deg) } }
+    @keyframes pulse { to { opacity:.35 } }
+    @media(max-width:640px) {
+      .overview-grid,.skeleton-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+      .metric { padding:12px }
+      .metric-value { font-size:16px }
+      .file-main { flex-basis:100% }
+      .file-actions { margin:0 }
+      .link-actions { gap:6px }
     }
   </style>
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
-  <main id="main-content" class="shell">
-    <section class="hero" aria-labelledby="page-title">
-      <div class="hero-intro">
-        <h1 id="page-title">GitHub 资源，<br><span class="highlight">一步直达。</span></h1>
-        <p class="hero-copy">浏览仓库，获取版本与文件。只需一个链接。</p>
+  <header class="topbar">
+    <a class="brand" href="${escapeHtml(normalizedPrefix)}" aria-label="Passage 首页">
+      <svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="var(--primary)"/><path fill="var(--on-primary)" d="M8 11h7l8 9-8 9H8l8-9zm11 0h7l8 9-8 9h-7l8-9z"/></svg>Passage
+    </a>
+    <div class="tools">
+      <button class="icon-button" id="help" aria-label="使用帮助" title="使用帮助">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 1 1 4.5 2.2Q12 12.4 12 14m0 3v.1"/></svg>
+      </button>
+      <button class="icon-button" id="theme-toggle" aria-label="切换主题">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path id="theme-icon"/></svg>
+      </button>
+    </div>
+  </header>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <h2 id="guide-title">使用帮助</h2>
+    <p><b>浏览 GitHub 仓库</b><br>粘贴公开仓库首页链接，查看版本、文件和 README，或复制克隆命令。</p>
+    <p><b>生成代理链接</b><br>支持 GitHub 的 Raw、Blob、Release、Archive、Gist 等资源，也支持 Hugging Face 的公开模型、数据集和 Space 文件。请使用 HTTPS 链接。</p>
+    <p><b>快捷键</b><br>按 / 聚焦输入框，按 Enter 提交，在输入框内按 Esc 清空。</p>
+    <form method="dialog"><button class="primary-button">知道了</button></form>
+  </dialog>
+  <main id="main-content">
+    <section class="workspace" aria-labelledby="page-title">
+      <div class="hero">
+        <div>
+          <h1 id="page-title">资源中转站</h1>
+          <p>浏览 GitHub 仓库，为 GitHub 和 Hugging Face 文件生成代理链接。</p>
+        </div>
+        <svg class="flight" viewBox="0 0 320 164" aria-hidden="true">
+          <defs>
+            <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".9" fill="currentColor"/></pattern>
+            <path id="spark" d="M0-11Q1-1 10 0Q1 1 0 11Q-1 1-10 0Q-1-1 0-11Z" fill="currentColor"/>
+          </defs>
+          <ellipse cx="204" cy="142" rx="72" ry="7" fill="url(#dots)"/>
+          <path d="M6 118C55 161 133 100 95 89C54 79 75 173 163 99" stroke="currentColor" stroke-width="2" stroke-dasharray="5 6" stroke-linecap="round" fill="none"/>
+          <g stroke="currentColor" stroke-width="2.6" stroke-linejoin="round">
+            <path fill="var(--paper)" d="M119 64 285 13 230 128 181 91Z"/>
+            <path fill="currentColor" d="M166 84 285 13 191 96 171 117Z"/>
+            <path fill="url(#dots)" d="M171 117 181 91 198 102Z"/>
+            <path fill="var(--paper)" d="M181 91 285 13 230 128Z"/>
+            <path d="M136 39 161 29m-5 12 24-9m86 78 15-28m-5 32 7-13" fill="none" stroke-linecap="round"/>
+          </g>
+          <use href="#spark" x="83" y="44"/><use href="#spark" x="302" y="63"/>
+          <use href="#spark" transform="translate(44 87) scale(.62)"/>
+          <circle cx="110" cy="20" r="2.8" fill="currentColor"/>
+        </svg>
       </div>
-
-      <div class="command-panel" aria-label="GitHub 链接处理工具">
-        <form id="url-form" class="url-form" autocomplete="off" novalidate>
-          <div class="input-label-row">
-            <label class="input-label" for="url-input">GitHub 链接</label>
-            <div class="input-meta">
-              <span id="input-kind" class="input-kind">等待输入</span>
-              <button id="theme-toggle" class="icon-button" type="button" aria-label="切换为深色主题" title="切换主题">◐</button>
-            </div>
+      <form id="url-form" autocomplete="off" novalidate>
+        <div class="input-row">
+          <div class="field">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6m-4-2 2-2a4.3 4.3 0 0 1 6 6l-3 3m-3 3-2 2a4.3 4.3 0 0 1-6-6l3-3"/></svg>
+            <input id="url-input" aria-label="仓库或文件链接" aria-describedby="input-hint" type="url" inputmode="url" placeholder="粘贴仓库或文件链接" autocapitalize="off" spellcheck="false" required>
+            <kbd aria-hidden="true">/</kbd>
+            <button id="clear-input" type="button" class="icon-button" aria-label="清空输入" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
           </div>
-          <div class="input-action-row">
-            <div class="url-field">
-              <input id="url-input" class="url-input" name="github-resource-url" type="url" inputmode="url" autocomplete="off" aria-autocomplete="none" autocapitalize="off" spellcheck="false" placeholder="https://github.com/owner/repository" aria-describedby="input-hint" required>
-              <button id="clear-input" class="clear-button" type="button" aria-label="清空输入" title="清空输入" hidden>×</button>
-            </div>
-            <button id="submit-button" class="primary-button input-submit" type="submit">继续 →</button>
-          </div>
-          <p id="input-hint" class="form-hint" aria-live="polite">粘贴公开仓库或 GitHub 资源链接。</p>
-          <div class="quick-links" aria-label="示例链接">
-            <span class="quick-label">试试：</span>
-            <button class="example-button" type="button" data-example="https://github.com/cloudflare/workers-sdk">仓库</button>
-            <span class="quick-dot" aria-hidden="true">·</span>
-            <button class="example-button" type="button" data-example="https://raw.githubusercontent.com/cloudflare/workers-sdk/main/README.md">Raw 文件</button>
-            <span class="visually-hidden">按斜杠键可聚焦链接输入框。</span>
-          </div>
-        </form>
+          <button id="submit-button" class="primary-button input-submit" type="submit"><span id="submit-label">继续</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+        </div>
+        <div class="hint-row"><p id="input-hint" class="form-hint" aria-live="polite"></p></div>
+      </form>
+    </section>
+    <section class="examples" aria-labelledby="examples-title">
+      <h2 id="examples-title" class="examples-heading">试试这些示例</h2>
+      <div class="example-grid">
+        <button class="example" type="button" data-example="https://github.com/cloudflare/workers-sdk">
+          <span class="example-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1 0-4h12M9 3v8l2.5-2 2.5 2V3"/></svg></span>
+          <span><b>GitHub 仓库</b><small>浏览项目与发行版本</small></span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+        </button>
+        <button class="example" type="button" data-example="https://raw.githubusercontent.com/cloudflare/workers-sdk/main/README.md">
+          <span class="example-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg></span>
+          <span><b>Raw 文件</b><small>获取源码文件代理链接</small></span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+        </button>
+        <button class="example" type="button" data-example="https://huggingface.co/google-bert/bert-base-uncased/blob/main/config.json">
+          <span class="example-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5M7.5 4.5l9 5"/></svg></span>
+          <span><b>Hugging Face</b><small>下载模型配置文件</small></span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+        </button>
       </div>
     </section>
 
@@ -1877,9 +1368,7 @@ function generateHomePage(input, runtimeConfig) {
       <section id="resource-result" class="panel" aria-labelledby="resource-title" hidden>
         <div class="panel-header">
           <div>
-            <span class="section-kicker">资源链接</span>
-            <h2 id="resource-title">地址已准备好</h2>
-            <p class="section-caption">复制新地址，或直接打开资源。</p>
+            <h2 id="resource-title">代理链接已生成</h2>
           </div>
           <span id="resource-kind" class="badge success">GitHub 资源</span>
         </div>
@@ -1889,7 +1378,7 @@ function generateHomePage(input, runtimeConfig) {
             <input id="original-output" class="output-input" type="text" readonly>
           </div>
           <div class="url-card">
-            <label class="field-label" for="proxy-output">Passage 地址</label>
+            <label class="field-label" for="proxy-output">代理地址</label>
             <input id="proxy-output" class="output-input" type="text" readonly>
           </div>
         </div>
@@ -1974,6 +1463,7 @@ function generateHomePage(input, runtimeConfig) {
         </section>
       </div>
     </div>
+    <footer><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5Zm-4 9 3 3 5-5"/></svg>仅支持公开资源，请勿粘贴包含密钥的链接</footer>
   </main>
 
 
@@ -2000,7 +1490,7 @@ function generateHomePage(input, runtimeConfig) {
     var submitButton = byId("submit-button");
     var clearButton = byId("clear-input");
     var inputHint = byId("input-hint");
-    var inputKind = byId("input-kind");
+
     var globalStatus = byId("global-status");
     var resourceResult = byId("resource-result");
     var projectResult = byId("project-result");
@@ -2026,11 +1516,6 @@ function generateHomePage(input, runtimeConfig) {
       var nextClass = "form-hint" + (kind ? " " + kind : "");
       if (inputHint.textContent !== message) inputHint.textContent = message;
       if (inputHint.className !== nextClass) inputHint.className = nextClass;
-    }
-
-    function setInputKind(label, valid) {
-      inputKind.textContent = label;
-      inputKind.className = "input-kind" + (valid ? " valid" : "");
     }
 
     function apiUrl(route, parameters) {
@@ -2067,12 +1552,24 @@ function generateHomePage(input, runtimeConfig) {
       return decoded;
     }
 
+    var MAX_PROXY_URL_LENGTH = ${MAX_PROXY_URL_LENGTH};
+    ${isControlCharacter}
+    ${decodeSegment}
+    ${pathSegments}
+    ${isRepositoryPart}
+    ${huggingFaceFile}
+
     function classifyInput(value) {
       var parsed = safeHttpsUrl(String(value || "").trim());
-      if (!parsed) return { type: "invalid", message: "请输入有效的 GitHub HTTPS 链接。" };
+      if (!parsed) return { type: "invalid", message: "请输入有效的 HTTPS 链接。" };
       parsed.hash = "";
       var host = parsed.hostname.toLowerCase();
       var rawSegments = parsed.pathname.split("/").filter(Boolean);
+      if (host === "huggingface.co" || host === "hf.co") {
+        var file = huggingFaceFile(parsed);
+        if (!file) return { type: "invalid", message: "请粘贴 Hugging Face 文件的 blob、resolve 或 raw 链接。" };
+        return { type: "resource", url: parsed.href, kind: "Hugging Face 文件" };
+      }
 
       if ((host === "github.com" || host === "www.github.com") && rawSegments.length === 2) {
         var owner = cleanProjectSegment(rawSegments[0]);
@@ -2087,7 +1584,7 @@ function generateHomePage(input, runtimeConfig) {
       if (isSupportedResource(parsed, rawSegments)) {
         return { type: "resource", url: parsed.href, kind: resourceKind(parsed, rawSegments) };
       }
-      return { type: "invalid", message: "该链接不是仓库首页，也不是受支持的 GitHub 资源。" };
+      return { type: "invalid", message: "请输入支持的 GitHub 或 Hugging Face 链接。" };
     }
 
     function isSupportedResource(parsed, segments) {
@@ -2175,7 +1672,8 @@ function generateHomePage(input, runtimeConfig) {
       }
     }
 
-    function resetResults(showWelcome) {
+    function resetResults() {
+      submitButton.disabled = false;
       setVisible(resourceResult, false);
       setVisible(projectResult, false);
       hideStatus();
@@ -2279,24 +1777,21 @@ function generateHomePage(input, runtimeConfig) {
       input.removeAttribute("aria-invalid");
       if (classification.type === "project") {
         setInputHint("已识别为公开仓库，正在打开项目视图。", "success");
-        setInputKind("仓库", true);
         if (!options || options.updateHistory !== false) updateAddress(classification.url, false);
         loadRepository(classification, options);
       } else if (classification.type === "resource") {
         setInputHint("已识别为 " + classification.kind + "，正在生成代理地址。", "success");
-        setInputKind(classification.kind, true);
         if (!options || options.updateHistory !== false) updateAddress(classification.url, false);
         renderResource(classification.url, classification.kind, options);
       } else {
         input.setAttribute("aria-invalid", "true");
         setInputHint(classification.message, "error");
-        setInputKind("链接无效", false);
         input.focus();
       }
     }
 
     function renderResource(resourceUrl, kind, options) {
-      resetResults(false);
+      resetResults();
       var proxied = proxyUrl(resourceUrl);
       if (!proxied) {
         setInputHint("该资源无法安全转换为代理地址。", "error");
@@ -2320,14 +1815,14 @@ function generateHomePage(input, runtimeConfig) {
     }
 
     async function loadRepository(classification, options) {
-      resetResults(false);
+      resetResults();
       setVisible(projectResult, true);
       ["warnings-panel", "overview-panel", "releases-panel", "files-panel", "readme-panel"].forEach(function (id) {
         setVisible(byId(id), false);
       });
       showLoadingStatus("正在打开 " + classification.owner + "/" + classification.repo);
       submitButton.disabled = true;
-      submitButton.textContent = "加载中…";
+      byId("submit-label").textContent = "加载中…";
       var sequence = requestSequence;
       var controller = new AbortController();
       activeController = controller;
@@ -2797,24 +2292,20 @@ function generateHomePage(input, runtimeConfig) {
       var value = input.value.trim();
       setVisible(clearButton, value.length > 0);
       if (!value) {
-        setInputHint("粘贴公开仓库或 GitHub 资源链接。");
-        setInputKind("等待输入", false);
-        submitButton.textContent = "继续 →";
+        setInputHint("");
+        byId("submit-label").textContent = "继续";
         return;
       }
       var classification = classifyInput(value);
       if (classification.type === "project") {
         setInputHint("仓库链接已识别。", "success");
-        setInputKind("仓库", true);
-        submitButton.textContent = "浏览仓库 →";
+        byId("submit-label").textContent = "浏览仓库";
       } else if (classification.type === "resource") {
         setInputHint(classification.kind + " 资源已识别。", "success");
-        setInputKind(classification.kind, true);
-        submitButton.textContent = "生成代理 →";
+        byId("submit-label").textContent = "生成代理";
       } else {
-        setInputHint("继续输入完整的 GitHub HTTPS 链接。");
-        setInputKind("待识别", false);
-        submitButton.textContent = "继续 →";
+        setInputHint("继续输入完整的 HTTPS 链接。");
+        byId("submit-label").textContent = "继续";
       }
     }
 
@@ -2824,49 +2315,55 @@ function generateHomePage(input, runtimeConfig) {
       input.value = value;
       updateInputPreview();
       if (!value) {
-        resetResults(true);
-        document.title = "Passage — GitHub 资源中转与仓库浏览";
+        resetResults();
+        document.title = "Passage — GitHub 与 Hugging Face 资源中转";
         return;
       }
       handleClassification(classifyInput(value), { updateHistory: false, scroll: options && options.scroll === true });
     }
 
-    function currentDarkMode() {
-      var theme = document.documentElement.getAttribute("data-theme");
-      if (theme === "dark") return true;
-      if (theme === "light") return false;
-      return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    }
-
-    function updateThemeButton() {
-      var dark = currentDarkMode();
-      var button = byId("theme-toggle");
-      button.textContent = dark ? "☀" : "◐";
-      button.setAttribute("aria-label", dark ? "切换为浅色主题" : "切换为深色主题");
-      button.title = dark ? "切换为浅色主题" : "切换为深色主题";
-    }
+    var systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+    var preference;
+    try { preference = localStorage.getItem("passage-theme"); } catch (_) {}
 
     function initializeTheme() {
-      var stored = "light";
-      try { stored = window.localStorage.getItem("passage-theme") || "light"; } catch (error) { stored = "light"; }
-      if (stored !== "light" && stored !== "dark") stored = "light";
-      document.documentElement.setAttribute("data-theme", stored);
-      updateThemeButton();
+      var dark = preference === "dark" || (preference !== "light" && systemTheme.matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      var button = byId("theme-toggle");
+      button.title = dark ? "切换到浅色模式" : "切换到深色模式";
+      button.setAttribute("aria-label", button.title);
+      byId("theme-icon").setAttribute("d", dark
+        ? "M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"
+        : "M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z");
     }
 
+    byId("help").addEventListener("click", function () { byId("guide").showModal(); });
+    byId("theme-toggle").addEventListener("click", function () {
+      preference = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      try { localStorage.setItem("passage-theme", preference); } catch (_) {}
+      initializeTheme();
+    });
+    systemTheme.addEventListener("change", initializeTheme);
     form.addEventListener("submit", function (event) {
       event.preventDefault();
       handleClassification(classifyInput(input.value));
     });
 
-    input.addEventListener("input", updateInputPreview);
+    input.addEventListener("input", function () {
+      if (activeController || !resourceResult.hidden || !projectResult.hidden) {
+        resetResults();
+        updateAddress("", false);
+        document.title = "Passage — GitHub 与 Hugging Face 资源中转";
+      }
+      updateInputPreview();
+    });
 
     clearButton.addEventListener("click", function () {
       input.value = "";
       updateInputPreview();
       updateAddress("", false);
-      resetResults(true);
-      document.title = "Passage — GitHub 资源中转与仓库浏览";
+      resetResults();
+      document.title = "Passage — GitHub 与 Hugging Face 资源中转";
       input.focus();
     });
 
@@ -2888,20 +2385,9 @@ function generateHomePage(input, runtimeConfig) {
 
     fileFilter.addEventListener("input", renderFilteredRoot);
 
-    byId("theme-toggle").addEventListener("click", function () {
-      var next = currentDarkMode() ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      try { window.localStorage.setItem("passage-theme", next); } catch (error) { }
-      updateThemeButton();
-    });
-
-    if (window.matchMedia) {
-      var media = window.matchMedia("(prefers-color-scheme: dark)");
-      if (typeof media.addEventListener === "function") media.addEventListener("change", updateThemeButton);
-    }
-
     document.addEventListener("keydown", function (event) {
       var tag = event.target && event.target.tagName ? event.target.tagName.toLowerCase() : "";
+      if (byId("guide").open) return;
       if (event.key === "/" && tag !== "input" && tag !== "textarea") {
         event.preventDefault();
         input.focus();
