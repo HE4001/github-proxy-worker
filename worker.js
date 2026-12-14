@@ -1109,13 +1109,13 @@ function generateHomePage(input, runtimeConfig) {
       --bg:#fafafa; --surface:#fff; --low:#f4f4f4; --tone:#ebebeb;
       --ink:#191919; --primary:#151515; --on-primary:white; --muted:#595959;
       --line:#dedede; --outline:#999; --warning:var(--tone); --on-warning:var(--ink);
-      --error:var(--ink); --hover:#0000000c; --art:#161616; --paper:white;
+      --error:var(--ink); --hover:#0000000c;
     }
     :root[data-theme=dark] {
       color-scheme:dark;
       --bg:#101010; --surface:#1c1c1c; --low:#252525; --tone:#303030;
       --ink:#f5f5f5; --primary:#fafafa; --on-primary:#151515; --muted:#bcbcbc;
-      --line:#414141; --outline:#888; --hover:#ffffff15; --art:#f1f1f1; --paper:#242424;
+      --line:#414141; --outline:#888; --hover:#ffffff15;
     }
     * { box-sizing:border-box; min-width:0 }
     [hidden] { display:none!important }
@@ -1133,14 +1133,12 @@ function generateHomePage(input, runtimeConfig) {
     h1 { font-size:clamp(36px,4.4vw,56px); line-height:1.22; letter-spacing:-.045em; font-weight:650 }
     h2 { font-size:24px; line-height:1.35; font-weight:600 }
     h3 { font-size:17px; font-weight:600 }
-    .topbar,.brand,.tools,.primary-button,.secondary-button,.button-link,.secondary-link,.icon-button,.example,.example-icon,.hero,.field,.input-row,.examples-heading,footer {
+    .topbar,.tools,.primary-button,.secondary-button,.button-link,.secondary-link,.icon-button,.field,.input-row {
       display:flex; align-items:center; gap:10px
     }
     .skip-link { position:absolute; left:12px; top:-100px; background:var(--surface); padding:12px; z-index:1 }
     .skip-link:focus { top:10px }
-    .topbar { justify-content:space-between; padding:18px clamp(20px,5vw,88px) }
-    .brand { font-size:24px; font-weight:650; letter-spacing:-1px }
-    .brand svg { width:36px; height:36px }
+    .topbar { justify-content:flex-end; padding:18px clamp(20px,5vw,88px) }
     .tools { gap:4px }
     .icon-button,.primary-button,.secondary-button,.button-link,.secondary-link { justify-content:center; min-height:44px; border-radius:100px; font-size:14px; font-weight:600; padding:0 20px; white-space:nowrap }
     .icon-button { padding:0; width:44px; flex:none }
@@ -1149,11 +1147,10 @@ function generateHomePage(input, runtimeConfig) {
     .icon-button:hover,.file-actions a:hover,.asset-link:hover,.text-button:hover,.release-summary:hover { background:var(--hover) }
     .primary-button:hover,.button-link:hover,.secondary-button:hover,.secondary-link:hover { box-shadow:0 2px 6px #0003; opacity:.88 }
     main { width:min(960px,92%); margin:clamp(32px,7vh,84px) auto 48px }
-    .workspace { background:var(--low); border-radius:36px; padding:clamp(28px,4vw,52px); position:relative }
-    .hero { justify-content:space-between; margin-bottom:32px; position:relative }
+    .workspace { max-width:840px; margin-inline:auto; padding:clamp(28px,4vw,52px) 0 24px; --field-shadow:0 0 0 1px var(--line), 0 2px 4px #00000006, 0 8px 24px #0000000a }
+    .hero { text-align:center; margin-bottom:30px }
     .hero p { color:var(--muted); margin-top:14px; font-size:16px; line-height:1.7; text-wrap:balance }
-    .flight { width:36%; max-width:320px; margin:-18px 0; color:var(--art); pointer-events:none }
-    .input-row { padding:9px; border-radius:40px; background:var(--surface); box-shadow:0 2px 6px #0000000d,0 0 0 1px var(--line); transition:box-shadow .18s }
+    .input-row { padding:9px; border-radius:40px; background:var(--surface); box-shadow:var(--field-shadow); transition:box-shadow .18s }
     .input-row:focus-within { box-shadow:0 0 0 2px var(--ink) }
     .field { flex:1; padding-left:15px; gap:14px; color:var(--muted) }
     .field input { width:100%; height:48px; outline:none; color:var(--ink) }
@@ -1167,52 +1164,25 @@ function generateHomePage(input, runtimeConfig) {
     .hint-row .form-hint { margin:0 }
     .form-hint.error { font-weight:600 }
     .form-hint.error::before { content:"⚠ "; font-family:Arial,sans-serif }
-    .examples { margin-top:36px }
-    .examples-heading { font-weight:550; font-size:17px; padding:0 4px 16px }
-    .example-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px }
-    .example { border:1px solid var(--line); background:var(--surface); border-radius:22px; text-align:left; padding:24px 20px; gap:14px; position:relative }
-    .example:hover { transform:translateY(-2px); box-shadow:0 4px 12px #00000010; background:var(--low) }
-    .example-icon { width:46px; height:46px; background:var(--low); border-radius:50%; justify-content:center; flex:none }
-    .example-icon svg { width:26px; height:26px }
-    .example b { font-size:16px; font-weight:600 }
-    .example small { display:block; font-size:13px; margin-top:3px; color:var(--muted) }
-    .example>.icon { width:18px; margin-left:auto; align-self:flex-start }
-    footer { justify-content:center; font-size:13px; color:var(--muted); margin:44px 0 }
-    footer svg.icon { width:16px; height:16px }
     .results:has(> :not([hidden])) { margin-top:24px }
-    main:has(.results > :not([hidden])) .examples { display:none }
     dialog { background:var(--surface); color:var(--ink); border:0; width:min(460px,92%); border-radius:28px; padding:28px }
     dialog::backdrop { background:#0008 }
     dialog p { font-size:15px; color:var(--muted); margin:16px 0 }
     dialog button { margin:20px 0 0 auto }
-    @media(max-width:900px) {
-      .example { align-items:flex-start; flex-direction:column; padding:20px }
-      .example>.icon { position:absolute; right:18px; top:20px }
-      .hero p { max-width:320px }
-    }
     @media(max-width:680px) {
       main { margin:20px auto 28px }
       .topbar { padding:10px 16px }
-      .brand { font-size:21px }
-      .brand svg { width:32px; height:32px }
-      .workspace { padding:28px 18px 22px; border-radius:26px }
-      .hero { padding-left:4px; margin-bottom:22px }
+      .workspace { padding:28px 6px 16px }
+      .hero { margin-bottom:22px }
       h1 { font-size:clamp(28px,7.4vw,36px) }
       .hero p { margin-top:14px; font-size:14px; max-width:none }
-      .flight { position:absolute; width:30%; right:-4px; top:-13px; margin:0; max-width:118px }
-      .hero h1 { min-height:44px }
       .input-row { flex-wrap:wrap; background:none; box-shadow:none!important; padding:0; gap:12px }
-      .field { flex-basis:100%; padding:0 8px 0 15px; border-radius:28px; background:var(--surface); gap:8px; box-shadow:0 0 0 1px var(--line) }
+      .field { flex-basis:100%; padding:0 8px 0 15px; border-radius:28px; background:var(--surface); gap:8px; box-shadow:var(--field-shadow); transition:box-shadow .18s }
       .field:focus-within { box-shadow:0 0 0 2px var(--ink) }
       .field input { height:54px }
       kbd { display:none }
       .input-submit { width:100% }
       .hint-row { margin:12px 4px 0 }
-      .example-grid { grid-template-columns:1fr; gap:10px }
-      .example { align-items:center; flex-direction:row; padding:14px 16px; border-radius:18px }
-      .example>.icon { position:static; align-self:center }
-      .examples { margin-top:26px }
-      footer { margin:28px 0 }
     }
     @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important } }
     /* Resource and repository views */
@@ -1283,9 +1253,6 @@ function generateHomePage(input, runtimeConfig) {
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <header class="topbar">
-    <a class="brand" href="${escapeHtml(normalizedPrefix)}" aria-label="Passage 首页">
-      <svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="var(--primary)"/><path fill="var(--on-primary)" d="M8 11h7l8 9-8 9H8l8-9zm11 0h7l8 9-8 9h-7l8-9z"/></svg>Passage
-    </a>
     <div class="tools">
       <button class="icon-button" id="help" aria-label="使用帮助" title="使用帮助">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 1 1 4.5 2.2Q12 12.4 12 14m0 3v.1"/></svg>
@@ -1305,28 +1272,8 @@ function generateHomePage(input, runtimeConfig) {
   <main id="main-content">
     <section class="workspace" aria-labelledby="page-title">
       <div class="hero">
-        <div>
           <h1 id="page-title">资源中转站</h1>
           <p>浏览 GitHub 仓库，为 GitHub 和 Hugging Face 文件生成代理链接。</p>
-        </div>
-        <svg class="flight" viewBox="0 0 320 164" aria-hidden="true">
-          <defs>
-            <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".9" fill="currentColor"/></pattern>
-            <path id="spark" d="M0-11Q1-1 10 0Q1 1 0 11Q-1 1-10 0Q-1-1 0-11Z" fill="currentColor"/>
-          </defs>
-          <ellipse cx="204" cy="142" rx="72" ry="7" fill="url(#dots)"/>
-          <path d="M6 118C55 161 133 100 95 89C54 79 75 173 163 99" stroke="currentColor" stroke-width="2" stroke-dasharray="5 6" stroke-linecap="round" fill="none"/>
-          <g stroke="currentColor" stroke-width="2.6" stroke-linejoin="round">
-            <path fill="var(--paper)" d="M119 64 285 13 230 128 181 91Z"/>
-            <path fill="currentColor" d="M166 84 285 13 191 96 171 117Z"/>
-            <path fill="url(#dots)" d="M171 117 181 91 198 102Z"/>
-            <path fill="var(--paper)" d="M181 91 285 13 230 128Z"/>
-            <path d="M136 39 161 29m-5 12 24-9m86 78 15-28m-5 32 7-13" fill="none" stroke-linecap="round"/>
-          </g>
-          <use href="#spark" x="83" y="44"/><use href="#spark" x="302" y="63"/>
-          <use href="#spark" transform="translate(44 87) scale(.62)"/>
-          <circle cx="110" cy="20" r="2.8" fill="currentColor"/>
-        </svg>
       </div>
       <form id="url-form" autocomplete="off" novalidate>
         <div class="input-row">
@@ -1341,27 +1288,6 @@ function generateHomePage(input, runtimeConfig) {
         <div class="hint-row"><p id="input-hint" class="form-hint" aria-live="polite"></p></div>
       </form>
     </section>
-    <section class="examples" aria-labelledby="examples-title">
-      <h2 id="examples-title" class="examples-heading">试试这些示例</h2>
-      <div class="example-grid">
-        <button class="example" type="button" data-example="https://github.com/cloudflare/workers-sdk">
-          <span class="example-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1 0-4h12M9 3v8l2.5-2 2.5 2V3"/></svg></span>
-          <span><b>GitHub 仓库</b><small>浏览项目与发行版本</small></span>
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
-        </button>
-        <button class="example" type="button" data-example="https://raw.githubusercontent.com/cloudflare/workers-sdk/main/README.md">
-          <span class="example-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg></span>
-          <span><b>Raw 文件</b><small>获取源码文件代理链接</small></span>
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
-        </button>
-        <button class="example" type="button" data-example="https://huggingface.co/google-bert/bert-base-uncased/blob/main/config.json">
-          <span class="example-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5M7.5 4.5l9 5"/></svg></span>
-          <span><b>Hugging Face</b><small>下载模型配置文件</small></span>
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
-        </button>
-      </div>
-    </section>
-
     <div id="results" class="results">
       <section id="global-status" class="panel status-panel" aria-live="polite" aria-atomic="true" hidden></section>
 
@@ -1463,7 +1389,6 @@ function generateHomePage(input, runtimeConfig) {
         </section>
       </div>
     </div>
-    <footer><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5Zm-4 9 3 3 5-5"/></svg>仅支持公开资源，请勿粘贴包含密钥的链接</footer>
   </main>
 
 
@@ -2365,14 +2290,6 @@ function generateHomePage(input, runtimeConfig) {
       resetResults();
       document.title = "Passage — GitHub 与 Hugging Face 资源中转";
       input.focus();
-    });
-
-    document.querySelectorAll("[data-example]").forEach(function (button) {
-      button.addEventListener("click", function () {
-        input.value = button.getAttribute("data-example") || "";
-        updateInputPreview();
-        handleClassification(classifyInput(input.value));
-      });
     });
 
     copyButton.addEventListener("click", function () {
