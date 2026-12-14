@@ -71,7 +71,8 @@
 - `PREFIX` 统一规范为以 `/` 开头、以 `/` 结尾。
 - 首页、API、代理链接和重定向都通过同一个前缀帮助函数生成。
 - 前端通过服务端注入的 JSON 配置获得 `PREFIX`，不硬编码 `/`。
-- 代理 URL 格式：`<origin><PREFIX><absolute-resource-url>`。
+- 代理 URL 格式为 `<DOWNLOAD_ORIGIN><PREFIX><absolute-resource-url>`。默认下载地址为 `https://dl.he4001.cc`，显式设为空字符串时使用当前站点地址。
+- 配置独立下载域名后，前端只提供首页、查询入口和仓库 API，旧代理路径返回 404。下载域名只处理资源代理和 Git 请求。前端的 `?q=` 资源查询直接跳转至下载域名。
 
 ## 6. 明确开发路径
 
@@ -89,7 +90,7 @@
 
 - 输入公开项目 URL 后无需刷新即可看到概览、Release、根目录文件和 README 链接。
 - 目录可逐级展开，错误不会破坏其他面板。
-- Release 资产与 Raw 文件可生成当前域名下、包含正确 `PREFIX` 的代理链接。
+- Release 资产与 Raw 文件使用配置的下载域名和正确的 `PREFIX`。
 - 原有支持的 GitHub 下载类型继续可用。
 - `Config.jsdelivr = 1` 时 Blob 与 Raw 分支都能转换为 jsDelivr。
 - 自定义 `PREFIX = '/gh/'` 时首页、API、代理和重定向均正确。

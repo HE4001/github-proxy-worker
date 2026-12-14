@@ -9,6 +9,7 @@
 // An env.CONFIG object with the same keys overrides this local configuration.
 var Config = {
   PREFIX: "/",
+  DOWNLOAD_ORIGIN: "https://dl.he4001.cc",
   jsdelivr: 0,
   MAX_REDIRECTS: 4
 };
@@ -58,6 +59,7 @@ var CORS_HEADERS = {
 };
 
 var ERROR_MESSAGES = {
+  invalid_download_origin: "DOWNLOAD_ORIGIN must be an HTTPS origin.",
   bad_request: "The request is invalid.",
   invalid_target: "Expected a supported GitHub or Hugging Face resource URL.",
   invalid_repository_url: "A public GitHub repository URL is required.",
@@ -102,6 +104,16 @@ function normalizePrefix(value) {
   return prefix;
 }
 
+function normalizeDownloadOrigin(value) {
+  if (value === undefined || value === "") return "";
+  if (typeof value !== "string" || !/^https:\/\/[a-z0-9.-]+\/?$/i.test(value.trim())) return null;
+  try {
+    return new URL(value.trim()).origin;
+  } catch (_) {
+    return null;
+  }
+}
+
 function getRuntimeConfig(overrides) {
   var configured = {};
 
@@ -121,6 +133,9 @@ function getRuntimeConfig(overrides) {
   } catch (_) {
     // Ignore an unavailable globalThis in older runtimes.
   }
+  if (typeof DOWNLOAD_ORIGIN !== "undefined") {
+    configured = Object.assign({}, configured, { DOWNLOAD_ORIGIN: DOWNLOAD_ORIGIN });
+  }
   if (overrides && typeof overrides === "object") {
     configured = Object.assign({}, configured, overrides);
   }
@@ -131,6 +146,7 @@ function getRuntimeConfig(overrides) {
 
   return {
     PREFIX: normalizePrefix(configured.PREFIX),
+    DOWNLOAD_ORIGIN: normalizeDownloadOrigin(configured.DOWNLOAD_ORIGIN),
     jsDelivr: configured.jsdelivr === true || configured.jsdelivr === 1 || configured.jsdelivr === "1" || configured.jsDelivr === true || configured.jsDelivr === 1 || configured.JSDELIVR === true,
     MAX_REDIRECTS: maxRedirects
   };
@@ -440,9 +456,8 @@ function buildJsDelivrUrl(info) {
 }
 
 function buildProxyUrl(request, target, config) {
-  var origin = getOrigin(request);
   var runtime = config || getRuntimeConfig();
-  return origin + runtime.PREFIX + String(target);
+  return (runtime.DOWNLOAD_ORIGIN || getOrigin(request)) + runtime.PREFIX + String(target);
 }
 
 function extractProxyTarget(requestUrl, prefix) {
@@ -1092,7 +1107,10 @@ function generateHomePage(input, runtimeConfig) {
   configuredPrefix = configuredPrefix.split(/[?#]/, 1)[0].replace(/\\/g, "/");
   var prefixCore = configuredPrefix.replace(/^\/+|\/+$/g, "");
   var normalizedPrefix = prefixCore ? "/" + prefixCore + "/" : "/";
-  var clientConfig = jsonForScript({ prefix: normalizedPrefix });
+  var clientConfig = jsonForScript({
+    prefix: normalizedPrefix,
+    downloadOrigin: (runtimeConfig || getRuntimeConfig()).DOWNLOAD_ORIGIN || ""
+  });
 
   return String.raw`<!doctype html>
 <html lang="zh-CN" data-theme="light">
@@ -1403,6 +1421,7 @@ function generateHomePage(input, runtimeConfig) {
     var prefixCore = rawPrefix.replace(/^\/+|\/+$/g, "");
     var prefix = prefixCore ? "/" + prefixCore + "/" : "/";
     var origin = window.location.origin;
+    var downloadOrigin = config.downloadOrigin || origin;
     var requestSequence = 0;
     var activeController = null;
     var lastAction = null;
@@ -1550,7 +1569,7 @@ function generateHomePage(input, runtimeConfig) {
     function proxyUrl(externalUrl) {
       var classification = classifyInput(externalUrl);
       if (classification.type !== "resource") return null;
-      return origin + prefix + classification.url;
+      return downloadOrigin + prefix + classification.url;
     }
 
     function setExternalLink(link, value, hosts) {
@@ -1869,7 +1888,7 @@ function generateHomePage(input, runtimeConfig) {
       });
 
       var repositoryUrl = "https://github.com/" + encodeURIComponent(owner) + "/" + encodeURIComponent(repo) + ".git";
-      var cloneCommand = "git clone " + origin + prefix + repositoryUrl;
+      var cloneCommand = "git clone " + downloadOrigin + prefix + repositoryUrl;
       byId("clone-command").textContent = cloneCommand;
       byId("clone-status").textContent = "";
     }
@@ -2352,7 +2371,14 @@ async function handleRequest(request, env, options) {
     var requestUrl = new URL(request.url);
     var configSource = env && env.CONFIG ? env.CONFIG : env;
     var config = getRuntimeConfig(configSource);
+    if (config.DOWNLOAD_ORIGIN === null) return errorResponse("invalid_download_origin", 500, request);
+    var isDownloadHost = !!config.DOWNLOAD_ORIGIN && requestUrl.host === new URL(config.DOWNLOAD_ORIGIN).host;
+    if (isDownloadHost && requestUrl.protocol !== "https:") return errorResponse("not_found", 404, request);
     var prefixWithoutSlash = config.PREFIX.length > 1 ? config.PREFIX.slice(0, -1) : config.PREFIX;
+    if (isDownloadHost && (requestUrl.pathname === prefixWithoutSlash ||
+        requestUrl.pathname === config.PREFIX || requestUrl.pathname.startsWith(config.PREFIX + "api/"))) {
+      return errorResponse("not_found", 404, request);
+    }
     if (requestUrl.pathname === prefixWithoutSlash && config.PREFIX !== "/") {
       return redirectResponse(getOrigin(request) + config.PREFIX + requestUrl.search, 308);
     }
@@ -2370,6 +2396,7 @@ async function handleRequest(request, env, options) {
     }
     if (requestUrl.pathname.indexOf(config.PREFIX + "api/") === 0) return errorResponse("bad_request", 400, request);
 
+    if (config.DOWNLOAD_ORIGIN && !isDownloadHost) return errorResponse("not_found", 404, request);
     var target = extractProxyTarget(requestUrl, config.PREFIX);
     if (!target) return errorResponse("invalid_target", 400, request);
     var targetInfo = parseResourceTarget(target);
@@ -2384,7 +2411,9 @@ async function handleRequest(request, env, options) {
     }
     if (config.jsDelivr && (targetInfo.kind === "blob" || targetInfo.kind === "raw")) {
       var jsDelivrUrl = buildJsDelivrUrl(targetInfo);
-      if (jsDelivrUrl) return redirectResponse(jsDelivrUrl, 302);
+      if (jsDelivrUrl && !isDownloadHost) return redirectResponse(jsDelivrUrl, 302);
+      // Keep the browser on the dedicated origin even with CDN acceleration.
+      if (jsDelivrUrl) targetInfo = parseResourceTarget(jsDelivrUrl) || targetInfo;
     }
     return fetchProxyResource(request, env, config, targetInfo);
   } catch (_) {

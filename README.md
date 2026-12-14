@@ -35,10 +35,10 @@ Passage 是一个运行在 Cloudflare Workers 上的轻量资源工具。仓库�
 
 Hugging Face 支持 `huggingface.co` 和 `hf.co`。文件预览链接中的 `blob` 会自动转换为 `resolve` 下载链接，`raw` 保留原始语义。仅支持无需认证的单文件链接，仓库浏览和克隆功能仅适用于 GitHub。
 
-也可以将完整资源链接直接接在站点地址后：
+也可以将完整资源链接直接接在下载域名和路径前缀后。未配置独立下载域名时使用站点地址。
 
 ```text
-https://your-worker.example/https://raw.githubusercontent.com/owner/repository/main/file.txt
+https://dl.he4001.cc/https://raw.githubusercontent.com/owner/repository/main/file.txt
 ```
 
 仓库浏览页面提供 README 的阅读和下载入口，不直接渲染全文。
@@ -47,13 +47,14 @@ https://your-worker.example/https://raw.githubusercontent.com/owner/repository/m
 
 1. 在 Cloudflare Workers 创建 Worker。
 2. 将本仓库的 `worker.js` 作为完整脚本部署。它使用经典 Service Worker 格式，入口为 `addEventListener("fetch", ...)`，替换模板时请替换整个文件。
-3. 访问 Worker 地址即可使用；如果设置了路径前缀，请访问对应路径。
+3. 将 `dl.he4001.cc` 绑定到同一个 Worker，然后通过前端地址访问首页。
 
 文件顶部的配置可以按需修改：
 
 ```js
 var Config = {
   PREFIX: "/",
+  DOWNLOAD_ORIGIN: "https://dl.he4001.cc",
   jsdelivr: 0,
   MAX_REDIRECTS: 4
 };
@@ -62,13 +63,20 @@ var Config = {
 | 配置项 | 说明 |
 | --- | --- |
 | `PREFIX` | 访问路径前缀，默认 `/`，也可设为 `/gh/` |
-| `jsdelivr` | 设为 `1` 时，将符合条件的 Blob、Raw 请求转到 jsDelivr |
+| `DOWNLOAD_ORIGIN` | 默认使用 `https://dl.he4001.cc`。设为空字符串时使用单域名 |
+| `jsdelivr` | 设为 `1` 时，符合条件的 Blob、Raw 请求使用 jsDelivr。双域名模式由 Worker 回源，单域名模式由浏览器跳转 |
 | `MAX_REDIRECTS` | 资源代理最多跟随的重定向次数，默认 `4` |
 
-使用 `/gh/` 前缀时，代理地址示例为：
+### 分离前端和下载域名
+
+1. 将前端域名（例如 `gh.example.com`）和下载域名 `dl.he4001.cc` 绑定到同一个 Worker。可参考 [Cloudflare 自定义域名文档](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)。
+2. 使用默认下载域名无需添加环境变量。已有的 Worker 文本变量 `DOWNLOAD_ORIGIN` 会覆盖脚本默认值。更换域名时只填 HTTPS 地址，不加端口、路径、查询参数或片段。
+3. 部署后从前端打开首页。仓库浏览和 API 留在前端，代理下载、复制的代理链接和 Git 克隆命令直接使用下载域名。前端的旧代理直链返回 404，下载域名的首页和仓库 API 也返回 404。
+
+两个域名共用 `PREFIX`。例如设为 `/gh/` 时，在 `https://gh.example.com/gh/` 生成的代理地址如下。
 
 ```text
-https://your-worker.example/gh/https://github.com/owner/repository/releases/download/v1.0.0/app.zip
+https://dl.he4001.cc/gh/https://github.com/owner/repository/releases/download/v1.0.0/app.zip
 ```
 
 可选配置 `GITHUB_TOKEN` Worker Secret，用于 GitHub API 认证。仅浏览公开仓库时，无需授予私有仓库访问权限；不要将 Token 写入公开代码。
